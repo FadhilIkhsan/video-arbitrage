@@ -14,8 +14,18 @@ from video_arbitrage.benchmark import (
     sample_host_telemetry,
     snapshot_rusage,
 )
-from video_arbitrage.config import SUPPORTED_INPUT_FORMATS, TARGET_PROFILES
-from video_arbitrage.engine import check_ffmpeg_installed, convert_file
+from video_arbitrage.config import (
+    SUPPORTED_INPUT_FORMATS,
+    TARGET_PROFILES,
+    TELEGRAM_SAFE_MAX_BYTES,
+    format_bytes_human,
+    parse_size_to_bytes,
+)
+from video_arbitrage.engine import (
+    check_ffmpeg_installed,
+    convert_file,
+    split_video_by_size,
+)
 
 
 def discover_files(source_spec: str, target_format: str, cwd: Path, *, scan_all: bool) -> list[Path]:
@@ -52,16 +62,37 @@ def discover_files(source_spec: str, target_format: str, cwd: Path, *, scan_all:
     return [explicit]
 
 
+def resolve_max_bytes(max_size_arg: str | None, telegram_flag: bool) -> int | None:
+    """Resolve optional byte ceiling from --max-size or --telegram."""
+    if max_size_arg is not None:
+        try:
+            return parse_size_to_bytes(max_size_arg)
+        except ValueError as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            sys.exit(1)
+    if telegram_flag:
+        return TELEGRAM_SAFE_MAX_BYTES
+    return None
+
+
+def _add_common_output_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("-o", "--out-dir", type=Path, default=Path("converted"), help="Folder output.")
+    parser.add_argument("-f", "--force", action="store_true", help="Timpa file output jika sudah ada.")
+    parser.add_argument("--no-benchmark", action="store_true", help="Sembunyikan laporan benchmark.")
+    parser.add_argument("--benchmark-json", type=Path, default=None, help="Simpan benchmark ke JSON.")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="video-arbitrage",
-        description="Smart Remux & Auto-Fallback Video Converter CLI with 6-Subsystem Benchmark.",
+        description="Smart Remux, Telegram Auto-Split, & 6-Subsystem Benchmark CLI.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    # Subcommand 1: convert
     conv = sub.add_parser(
         "convert",
-        help="Konversi video: video-arbitrage convert <ts|mov|all|file.ts> to <mp4> [--all]",
+        help="Konversi video (dan potong otomatis jika > batas ukuran): convert <src> to <mp4>",
     )
     conv.add_argument("source", help="Format asal (ts, mov, all) atau path file spesifik.")
     conv.add_argument("to_keyword", choices=("to",), help="Kata penghubung wajib: 'to'.")
@@ -72,12 +103,40 @@ def build_parser() -> argparse.ArgumentParser:
         help="Format tujuan (mp4, mov, mkv).",
     )
     conv.add_argument("--all", action="store_true", help="Konversi semua file cocok di direktori aktif.")
-    conv.add_argument("-o", "--out-dir", type=Path, default=Path("converted"), help="Folder output.")
-    conv.add_argument("-f", "--force", action="store_true", help="Timpa file output jika sudah ada.")
     conv.add_argument("--reencode", action="store_true", help="Paksa re-encode H.264/AAC.")
     conv.add_argument("--crf", type=int, default=20, help="Kualitas video saat re-encode (default: 20).")
-    conv.add_argument("--no-benchmark", action="store_true", help="Sembunyikan laporan benchmark.")
-    conv.add_argument("--benchmark-json", type=Path, default=None, help="Simpan benchmark ke file JSON.")
+    conv.add_argument(
+        "--max-size",
+        type=str,
+        default=None,
+        help="Potong otomatis jika hasil melebihi ukuran (misal: 4gb, 3.9gb, 500mb).",
+    )
+    conv.add_argument(
+        "--telegram",
+        action="store_true",
+        help="Aktifkan batas aman Telegram Premium (3.90 GB / < 4,000 MiB) untuk auto-split.",
+    )
+    _add_common_output_flags(conv)
+
+    # Subcommand 2: split (khusus potong file video pilihan tanpa konversi ulang)
+    spl = sub.add_parser(
+        "split",
+        help="Potong langsung 1 atau lebih video pilihan menjadi part <= batas ukuran (default: 3.90 GB).",
+    )
+    spl.add_argument("files", nargs="+", type=Path, help="Daftar file video yang ingin dipotong.")
+    spl.add_argument(
+        "--max-size",
+        type=str,
+        default=None,
+        help="Batas ukuran per part (default: 3.9gb; contoh lain: 4gb, 3.9gb, 50mb).",
+    )
+    spl.add_argument(
+        "--telegram",
+        action="store_true",
+        help="Gunakan batas aman Telegram Premium (3.90 GB).",
+    )
+    _add_common_output_flags(spl)
+
     return parser
 
 
@@ -92,14 +151,29 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     cwd = Path.cwd()
-    files = discover_files(args.source, args.target, cwd, scan_all=args.all)
-    if not files:
-        print(f"[WARN] Tidak ada file yang cocok untuk '{args.source}' di {cwd}")
-        return 0
-
     out_dir = args.out_dir if args.out_dir.is_absolute() else cwd / args.out_dir
+
+    if args.command == "convert":
+        files = discover_files(args.source, args.target, cwd, scan_all=args.all)
+        if not files:
+            print(f"[WARN] Tidak ada file yang cocok untuk '{args.source}' di {cwd}")
+            return 0
+        max_bytes = resolve_max_bytes(args.max_size, args.telegram)
+    else:
+        files = []
+        for raw_p in args.files:
+            resolved = raw_p.expanduser() if raw_p.is_absolute() else (cwd / raw_p)
+            if not resolved.exists() or not resolved.is_file():
+                print(f"[ERROR] File tidak ditemukan: {raw_p}", file=sys.stderr)
+                return 1
+            files.append(resolved)
+        max_bytes = resolve_max_bytes(args.max_size, args.telegram) or TELEGRAM_SAFE_MAX_BYTES
+
     print(f"[*] Target output folder : {out_dir}")
-    print(f"[*] Total file diproses  : {len(files)}\n")
+    print(f"[*] Total file diproses  : {len(files)}")
+    if max_bytes is not None:
+        print(f"[*] Batas ukuran / part  : {format_bytes_human(max_bytes)}")
+    print()
 
     hardware = detect_hardware()
     batch_t0 = time.perf_counter()
@@ -116,20 +190,31 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         for idx, src in enumerate(files, start=1):
-            result = convert_file(
-                src,
-                args.target,
-                out_dir,
-                force=args.force,
-                force_reencode=args.reencode,
-                crf=args.crf,
-            )
-            tag = f"[{idx}/{len(files)}] [{result.mode}]"
-            print(f"  {tag:<18} {src.name} -> {result.output.name} | {result.message}")
+            if args.command == "convert":
+                result = convert_file(
+                    src,
+                    args.target,
+                    out_dir,
+                    force=args.force,
+                    force_reencode=args.reencode,
+                    crf=args.crf,
+                    max_bytes=max_bytes,
+                )
+            else:
+                assert max_bytes is not None
+                result = split_video_by_size(
+                    src,
+                    out_dir,
+                    max_bytes,
+                    force=args.force,
+                )
 
-            if result.mode == "REMUX":
+            tag = f"[{idx}/{len(files)}] [{result.mode}]"
+            print(f"  {tag:<22} {src.name} -> {result.output.name} | {result.message}")
+
+            if result.mode.startswith("REMUX") or result.mode == "SPLIT":
                 remux_count += 1
-            elif result.mode == "RE-ENCODE":
+            elif result.mode.startswith("RE-ENCODE"):
                 reencode_count += 1
             elif result.mode == "SKIPPED":
                 skip_count += 1

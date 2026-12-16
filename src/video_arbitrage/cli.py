@@ -2,9 +2,17 @@
 """CLI entrypoint for video-arbitrage."""
 
 import argparse
+import json
 import sys
+import time
 from pathlib import Path
 
+from video_arbitrage.benchmark import (
+    BatchBenchmark,
+    detect_hardware,
+    format_benchmark_report,
+    snapshot_rusage,
+)
 from video_arbitrage.config import SUPPORTED_INPUT_FORMATS, TARGET_PROFILES
 from video_arbitrage.engine import check_ffmpeg_installed, convert_file
 
@@ -14,14 +22,13 @@ def discover_files(source_spec: str, target_format: str, cwd: Path, *, scan_all:
     lower = source_spec.lower().lstrip(".")
 
     if lower == "all":
-        files = [
+        return [
             p
             for p in sorted(cwd.iterdir())
             if p.is_file()
             and p.suffix.lower().lstrip(".") in SUPPORTED_INPUT_FORMATS
             and p.suffix.lower().lstrip(".") != target_format
         ]
-        return files
 
     if lower in SUPPORTED_INPUT_FORMATS:
         if not scan_all:
@@ -47,7 +54,7 @@ def discover_files(source_spec: str, target_format: str, cwd: Path, *, scan_all:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="video-arbitrage",
-        description="Smart Remux & Auto-Fallback Video Converter CLI.",
+        description="Smart Remux & Auto-Fallback Video Converter CLI with Compute Benchmark.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -87,6 +94,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=20,
         help="Kualitas video saat re-encode (default: 20, lebih kecil = lebih tajam).",
     )
+    conv.add_argument(
+        "--no-benchmark",
+        action="store_true",
+        help="Sembunyikan laporan benchmark komputasi di akhir eksekusi.",
+    )
+    conv.add_argument(
+        "--benchmark-json",
+        type=Path,
+        default=None,
+        help="Simpan hasil benchmark ke file JSON (misal: benchmark.json).",
+    )
     return parser
 
 
@@ -110,9 +128,17 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[*] Target output folder : {out_dir}")
     print(f"[*] Total file diproses  : {len(files)}\n")
 
-    ok_count = 0
+    hardware = detect_hardware()
+    batch_t0 = time.perf_counter()
+    batch_cpu0, _ = snapshot_rusage()
+
+    remux_count = 0
+    reencode_count = 0
     skip_count = 0
     fail_count = 0
+    total_input_bytes = 0
+    total_output_bytes = 0
+    total_media_sec = 0.0
 
     for idx, src in enumerate(files, start=1):
         result = convert_file(
@@ -125,14 +151,62 @@ def main(argv: list[str] | None = None) -> int:
         )
         tag = f"[{idx}/{len(files)}] [{result.mode}]"
         print(f"  {tag:<18} {src.name} -> {result.output.name} | {result.message}")
-        if result.mode in ("REMUX", "RE-ENCODE"):
-            ok_count += 1
+
+        if result.mode == "REMUX":
+            remux_count += 1
+        elif result.mode == "RE-ENCODE":
+            reencode_count += 1
         elif result.mode == "SKIPPED":
             skip_count += 1
         else:
             fail_count += 1
 
+        if result.benchmark is not None:
+            total_input_bytes += result.benchmark.input_bytes
+            total_output_bytes += result.benchmark.output_bytes
+            total_media_sec += result.benchmark.media_duration_sec
+
+    wall_time_sec = max(time.perf_counter() - batch_t0, 1e-6)
+    batch_cpu1, peak_rss_mb = snapshot_rusage()
+    total_cpu_time_sec = max(batch_cpu1 - batch_cpu0, 0.0)
+    avg_cpu_system_pct = min(
+        (total_cpu_time_sec / (wall_time_sec * hardware.logical_cores)) * 100.0,
+        100.0,
+    )
+    total_input_mb = total_input_bytes / (1024 * 1024)
+    total_output_mb = total_output_bytes / (1024 * 1024)
+    overall_speed_x = total_media_sec / wall_time_sec if total_media_sec > 0 else 0.0
+    io_throughput_mb_s = (total_input_mb + total_output_mb) / wall_time_sec
+
+    ok_count = remux_count + reencode_count
     print(f"\n[DONE] Sukses: {ok_count} | Dilewati: {skip_count} | Gagal: {fail_count}")
+
+    batch_bench = BatchBenchmark(
+        hardware=hardware,
+        wall_time_sec=wall_time_sec,
+        total_cpu_time_sec=total_cpu_time_sec,
+        avg_cpu_system_pct=avg_cpu_system_pct,
+        peak_rss_mb=peak_rss_mb,
+        total_input_mb=total_input_mb,
+        total_output_mb=total_output_mb,
+        total_media_sec=total_media_sec,
+        overall_speed_x=overall_speed_x,
+        io_throughput_mb_s=io_throughput_mb_s,
+        remux_count=remux_count,
+        reencode_count=reencode_count,
+        skipped_count=skip_count,
+        failed_count=fail_count,
+    )
+
+    if not args.no_benchmark:
+        print(format_benchmark_report(batch_bench))
+
+    if args.benchmark_json is not None:
+        json_path = args.benchmark_json if args.benchmark_json.is_absolute() else cwd / args.benchmark_json
+        json_path.parent.mkdir(parents=True, exist_ok=True)
+        json_path.write_text(json.dumps(batch_bench.to_dict(), indent=2), encoding="utf-8")
+        print(f"[OK] Benchmark JSON tersimpan -> {json_path}")
+
     return 1 if fail_count > 0 else 0
 
 

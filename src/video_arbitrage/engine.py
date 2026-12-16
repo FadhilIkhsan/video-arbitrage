@@ -1,11 +1,14 @@
-"""Core FFmpeg/FFprobe engine with Smart Remux, Auto-Fallback, and integrity checks."""
+"""Core FFmpeg/FFprobe engine with Smart Remux, Auto-Fallback, and benchmark telemetry."""
 
 import json
+import os
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from video_arbitrage.benchmark import FileBenchmark, snapshot_rusage
 from video_arbitrage.config import TARGET_PROFILES, TargetProfile
 
 
@@ -24,6 +27,7 @@ class ConversionResult:
     mode: str  # "REMUX" | "RE-ENCODE" | "SKIPPED" | "FAILED"
     verified: bool
     message: str
+    benchmark: FileBenchmark | None = None
 
 
 def check_ffmpeg_installed() -> None:
@@ -84,7 +88,6 @@ def can_smart_remux(probe: MediaProbe, profile: TargetProfile) -> bool:
         return False
     if probe.audio_codec is not None and probe.audio_codec not in profile.remux_audio_codecs:
         return False
-    # Pastikan pixel format kompatibel dengan Windows/Explorer preview (yuv420p)
     return not (probe.pix_fmt and probe.pix_fmt != "yuv420p")
 
 
@@ -135,7 +138,7 @@ def convert_file(
     force_reencode: bool = False,
     crf: int = 20,
 ) -> ConversionResult:
-    """Convert a single media file into output_dir and verify output integrity."""
+    """Convert a single media file into output_dir, verify integrity, and collect benchmark metrics."""
     profile = TARGET_PROFILES[target_format]
     output_dir.mkdir(parents=True, exist_ok=True)
     dst = output_dir / f"{src.stem}.{profile.extension}"
@@ -148,6 +151,10 @@ def convert_file(
             verified=True,
             message="Output sudah ada (gunakan -f untuk menimpa).",
         )
+
+    t0 = time.perf_counter()
+    cpu0, _ = snapshot_rusage()
+    input_bytes = src.stat().st_size if src.exists() else 0
 
     try:
         src_probe = probe_media(src)
@@ -166,7 +173,6 @@ def convert_file(
 
     res = subprocess.run(cmd, check=False, capture_output=True, text=True)
 
-    # Jika Smart Remux gagal karena bitstream TS korup/aneh, otomatis fallback ke Re-Encode
     if res.returncode != 0 and use_remux:
         mode_label = "RE-ENCODE"
         cmd = build_ffmpeg_command(src, dst, profile, remux=False, crf=crf)
@@ -182,12 +188,17 @@ def convert_file(
             message=res.stderr.strip() or "Konversi gagal tanpa output valid.",
         )
 
-    # Post-conversion integrity check (deteksi dini MP4 crash / tidak bisa preview)
     try:
         out_probe = probe_media(dst)
         is_valid = out_probe.video_codec is not None and out_probe.duration_sec > 0
     except RuntimeError:
         is_valid = False
+
+    elapsed_sec = max(time.perf_counter() - t0, 1e-6)
+    cpu1, _ = snapshot_rusage()
+    cpu_time_sec = max(cpu1 - cpu0, 0.0)
+    logical_cores = os.cpu_count() or 1
+    cpu_system_pct = min((cpu_time_sec / (elapsed_sec * logical_cores)) * 100.0, 100.0)
 
     if not is_valid:
         return ConversionResult(
@@ -198,6 +209,18 @@ def convert_file(
             message="File hasil gagal verifikasi ffprobe (potensi crash saat preview).",
         )
 
+    output_bytes = dst.stat().st_size
+    speed_x = out_probe.duration_sec / elapsed_sec if out_probe.duration_sec > 0 else 0.0
+    file_bench = FileBenchmark(
+        elapsed_sec=elapsed_sec,
+        cpu_time_sec=cpu_time_sec,
+        cpu_system_pct=cpu_system_pct,
+        input_bytes=input_bytes,
+        output_bytes=output_bytes,
+        media_duration_sec=out_probe.duration_sec,
+        speed_x=speed_x,
+    )
+
     return ConversionResult(
         source=src,
         output=dst,
@@ -205,6 +228,8 @@ def convert_file(
         verified=True,
         message=(
             f"OK ({out_probe.video_codec}/{out_probe.audio_codec or 'no-audio'}, "
-            f"{out_probe.duration_sec:.1f}s)"
+            f"{out_probe.duration_sec:.1f}s | {elapsed_sec:.2f}s, {speed_x:.1f}x, "
+            f"CPU {cpu_system_pct:.1f}%)"
         ),
+        benchmark=file_bench,
     )

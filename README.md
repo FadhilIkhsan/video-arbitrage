@@ -194,6 +194,21 @@ Agar lo bisa klik kanan folder video mana pun di Windows Explorer → pilih **Op
 
 ---
 
+
+## ⏱️ Built-In Compute & Hardware Benchmark (`v1.1.0`)
+
+Setiap eksekusi `video-arbitrage convert` secara otomatis menampilkan laporan performa perangkat keras (CPU model, logical cores, wall-clock time, total CPU time user+sys, rata-rata utilisasi CPU %, peak RAM FFmpeg, I/O throughput MB/s, dan kecepatan *realtime multiplier*).
+
+```zsh
+# Jalankan konversi + simpan laporan benchmark terstruktur ke JSON
+video-arbitrage convert ts to mp4 --all --benchmark-json acer_benchmark.json
+
+# Sembunyikan ringkasan benchmark jika butuh output ringkas
+video-arbitrage convert ts to mp4 --all --no-benchmark
+```
+
+---
+
 ## 🧪 Development, Testing, & CI/CD
 
 Sebelum melakukan `git push` atau menambah fitur baru, selalu jalankan gerbang kualitas lokal:

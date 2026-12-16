@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+converted/
+*.ts
+*.mp4
+*.mov
+*.mkv

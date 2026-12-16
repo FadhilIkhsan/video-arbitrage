@@ -198,7 +198,8 @@ def convert_file(
     cpu1, _ = snapshot_rusage()
     cpu_time_sec = max(cpu1 - cpu0, 0.0)
     logical_cores = os.cpu_count() or 1
-    cpu_system_pct = min((cpu_time_sec / (elapsed_sec * logical_cores)) * 100.0, 100.0)
+    cpu_single_core_pct = (cpu_time_sec / elapsed_sec) * 100.0
+    cpu_all_cores_pct = min((cpu_time_sec / (elapsed_sec * logical_cores)) * 100.0, 100.0)
 
     if not is_valid:
         return ConversionResult(
@@ -214,7 +215,8 @@ def convert_file(
     file_bench = FileBenchmark(
         elapsed_sec=elapsed_sec,
         cpu_time_sec=cpu_time_sec,
-        cpu_system_pct=cpu_system_pct,
+        cpu_single_core_pct=cpu_single_core_pct,
+        cpu_all_cores_pct=cpu_all_cores_pct,
         input_bytes=input_bytes,
         output_bytes=output_bytes,
         media_duration_sec=out_probe.duration_sec,
@@ -229,7 +231,7 @@ def convert_file(
         message=(
             f"OK ({out_probe.video_codec}/{out_probe.audio_codec or 'no-audio'}, "
             f"{out_probe.duration_sec:.1f}s | {elapsed_sec:.2f}s, {speed_x:.1f}x, "
-            f"CPU {cpu_system_pct:.1f}%)"
+            f"ProcCPU {cpu_all_cores_pct:.1f}%)"
         ),
         benchmark=file_bench,
     )

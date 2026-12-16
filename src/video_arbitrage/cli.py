@@ -11,6 +11,7 @@ from video_arbitrage.benchmark import (
     BatchBenchmark,
     detect_hardware,
     format_benchmark_report,
+    sample_host_telemetry,
     snapshot_rusage,
 )
 from video_arbitrage.config import SUPPORTED_INPUT_FORMATS, TARGET_PROFILES
@@ -54,7 +55,7 @@ def discover_files(source_spec: str, target_format: str, cwd: Path, *, scan_all:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="video-arbitrage",
-        description="Smart Remux & Auto-Fallback Video Converter CLI with Compute Benchmark.",
+        description="Smart Remux & Auto-Fallback Video Converter CLI with 6-Subsystem Benchmark.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -70,41 +71,13 @@ def build_parser() -> argparse.ArgumentParser:
         choices=tuple(TARGET_PROFILES.keys()),
         help="Format tujuan (mp4, mov, mkv).",
     )
-    conv.add_argument(
-        "--all",
-        action="store_true",
-        help="Konversi semua file yang cocok di direktori aktif.",
-    )
-    conv.add_argument(
-        "-o",
-        "--out-dir",
-        type=Path,
-        default=Path("converted"),
-        help="Folder output hasil konversi (default: ./converted).",
-    )
+    conv.add_argument("--all", action="store_true", help="Konversi semua file cocok di direktori aktif.")
+    conv.add_argument("-o", "--out-dir", type=Path, default=Path("converted"), help="Folder output.")
     conv.add_argument("-f", "--force", action="store_true", help="Timpa file output jika sudah ada.")
-    conv.add_argument(
-        "--reencode",
-        action="store_true",
-        help="Paksa re-encode H.264/AAC (abaikan Smart Remux).",
-    )
-    conv.add_argument(
-        "--crf",
-        type=int,
-        default=20,
-        help="Kualitas video saat re-encode (default: 20, lebih kecil = lebih tajam).",
-    )
-    conv.add_argument(
-        "--no-benchmark",
-        action="store_true",
-        help="Sembunyikan laporan benchmark komputasi di akhir eksekusi.",
-    )
-    conv.add_argument(
-        "--benchmark-json",
-        type=Path,
-        default=None,
-        help="Simpan hasil benchmark ke file JSON (misal: benchmark.json).",
-    )
+    conv.add_argument("--reencode", action="store_true", help="Paksa re-encode H.264/AAC.")
+    conv.add_argument("--crf", type=int, default=20, help="Kualitas video saat re-encode (default: 20).")
+    conv.add_argument("--no-benchmark", action="store_true", help="Sembunyikan laporan benchmark.")
+    conv.add_argument("--benchmark-json", type=Path, default=None, help="Simpan benchmark ke file JSON.")
     return parser
 
 
@@ -139,44 +112,57 @@ def main(argv: list[str] | None = None) -> int:
     total_input_bytes = 0
     total_output_bytes = 0
     total_media_sec = 0.0
+    interrupted = False
 
-    for idx, src in enumerate(files, start=1):
-        result = convert_file(
-            src,
-            args.target,
-            out_dir,
-            force=args.force,
-            force_reencode=args.reencode,
-            crf=args.crf,
-        )
-        tag = f"[{idx}/{len(files)}] [{result.mode}]"
-        print(f"  {tag:<18} {src.name} -> {result.output.name} | {result.message}")
+    try:
+        for idx, src in enumerate(files, start=1):
+            result = convert_file(
+                src,
+                args.target,
+                out_dir,
+                force=args.force,
+                force_reencode=args.reencode,
+                crf=args.crf,
+            )
+            tag = f"[{idx}/{len(files)}] [{result.mode}]"
+            print(f"  {tag:<18} {src.name} -> {result.output.name} | {result.message}")
 
-        if result.mode == "REMUX":
-            remux_count += 1
-        elif result.mode == "RE-ENCODE":
-            reencode_count += 1
-        elif result.mode == "SKIPPED":
-            skip_count += 1
-        else:
-            fail_count += 1
+            if result.mode == "REMUX":
+                remux_count += 1
+            elif result.mode == "RE-ENCODE":
+                reencode_count += 1
+            elif result.mode == "SKIPPED":
+                skip_count += 1
+            else:
+                fail_count += 1
 
-        if result.benchmark is not None:
-            total_input_bytes += result.benchmark.input_bytes
-            total_output_bytes += result.benchmark.output_bytes
-            total_media_sec += result.benchmark.media_duration_sec
+            if result.benchmark is not None:
+                total_input_bytes += result.benchmark.input_bytes
+                total_output_bytes += result.benchmark.output_bytes
+                total_media_sec += result.benchmark.media_duration_sec
+    except KeyboardInterrupt:
+        interrupted = True
+        print("\n[WARN] Dibatalkan oleh user (Ctrl+C). Menyusun laporan benchmark parsial...")
 
     wall_time_sec = max(time.perf_counter() - batch_t0, 1e-6)
     batch_cpu1, peak_rss_mb = snapshot_rusage()
     total_cpu_time_sec = max(batch_cpu1 - batch_cpu0, 0.0)
-    avg_cpu_system_pct = min(
+    avg_cpu_single_core_pct = (total_cpu_time_sec / wall_time_sec) * 100.0
+    avg_cpu_all_cores_pct = min(
         (total_cpu_time_sec / (wall_time_sec * hardware.logical_cores)) * 100.0,
         100.0,
     )
-    total_input_mb = total_input_bytes / (1024 * 1024)
-    total_output_mb = total_output_bytes / (1024 * 1024)
+    total_read_mb = total_input_bytes / (1024 * 1024)
+    total_write_mb = total_output_bytes / (1024 * 1024)
     overall_speed_x = total_media_sec / wall_time_sec if total_media_sec > 0 else 0.0
-    io_throughput_mb_s = (total_input_mb + total_output_mb) / wall_time_sec
+    io_throughput_mb_s = (total_read_mb + total_write_mb) / wall_time_sec
+
+    host_tel = sample_host_telemetry()
+    est_energy_wh = (
+        (host_tel.power_watts * wall_time_sec) / 3600.0
+        if host_tel.power_watts is not None
+        else None
+    )
 
     ok_count = remux_count + reencode_count
     print(f"\n[DONE] Sukses: {ok_count} | Dilewati: {skip_count} | Gagal: {fail_count}")
@@ -185,17 +171,24 @@ def main(argv: list[str] | None = None) -> int:
         hardware=hardware,
         wall_time_sec=wall_time_sec,
         total_cpu_time_sec=total_cpu_time_sec,
-        avg_cpu_system_pct=avg_cpu_system_pct,
+        avg_cpu_single_core_pct=avg_cpu_single_core_pct,
+        avg_cpu_all_cores_pct=avg_cpu_all_cores_pct,
         peak_rss_mb=peak_rss_mb,
-        total_input_mb=total_input_mb,
-        total_output_mb=total_output_mb,
+        total_read_mb=total_read_mb,
+        total_write_mb=total_write_mb,
+        io_throughput_mb_s=io_throughput_mb_s,
         total_media_sec=total_media_sec,
         overall_speed_x=overall_speed_x,
-        io_throughput_mb_s=io_throughput_mb_s,
+        gpu_util_pct=host_tel.gpu_util_pct,
+        npu_util_pct=host_tel.npu_util_pct,
+        power_source=host_tel.power_source,
+        power_watts=host_tel.power_watts,
+        est_energy_wh=est_energy_wh,
         remux_count=remux_count,
         reencode_count=reencode_count,
         skipped_count=skip_count,
         failed_count=fail_count,
+        interrupted=interrupted,
     )
 
     if not args.no_benchmark:
@@ -207,6 +200,8 @@ def main(argv: list[str] | None = None) -> int:
         json_path.write_text(json.dumps(batch_bench.to_dict(), indent=2), encoding="utf-8")
         print(f"[OK] Benchmark JSON tersimpan -> {json_path}")
 
+    if interrupted:
+        return 130
     return 1 if fail_count > 0 else 0
 
 
